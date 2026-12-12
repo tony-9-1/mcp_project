@@ -55,20 +55,20 @@ class MCP_ChatBot:
                 return
 
             assistant_message = response.choices[0].message
-            print("\n========== CLOUDFLARE RESPONSE ==========")
-            print("Finish reason:", response.choices[0].finish_reason)
 
-            print(
-                json.dumps(
-                    assistant_message.model_dump(
-                        mode="json",
-                        exclude_none=False
-                    ),
-                    indent=2
-                )
-            )
-
-            print("=========================================\n")
+            # --- DEBUG LOGS (COMMENTED OUT) ---
+            # print("\n========== CLOUDFLARE RESPONSE ==========")
+            # print("Finish reason:", response.choices[0].finish_reason)
+            # print(
+            #     json.dumps(
+            #         assistant_message.model_dump(
+            #             mode="json",
+            #             exclude_none=False
+            #         ),
+            #         indent=2
+            #     )
+            # )
+            # print("=========================================\n")
 
             # Build Cloudflare-compatible assistant message (content must be a string, never None)
             assistant_msg = {
@@ -86,7 +86,7 @@ class MCP_ChatBot:
 
             # If no tools are requested, print final answer
             if not assistant_message.tool_calls:
-                print(assistant_message.content)
+                print(f"\nAssistant: {assistant_message.content}")
                 return
 
             # Execute all requested tools
@@ -107,19 +107,18 @@ class MCP_ChatBot:
 
                 executed_calls.add(call_key)
 
-                print(
-                    f"\nCalling tool: {tool_name}"
-                    f"\nArguments: {tool_args}"
-                )
+                print(f"Calling tool '{tool_name}' with args: {tool_args}")
 
                 # Execute MCP tool
                 result = await self.session.call_tool(
                     tool_name,
                     arguments=tool_args
                 )
-                print("\n========== MCP RAW RESULT ==========")
-                print(result.model_dump(mode="json"))
-                print("====================================\n")
+
+                # --- DEBUG LOGS (COMMENTED OUT) ---
+                # print("\n========== MCP RAW RESULT ==========")
+                # print(result.model_dump(mode="json"))
+                # print("====================================\n")
 
                 # Convert MCP result into text
                 if result.structured_content is not None:
@@ -133,8 +132,10 @@ class MCP_ChatBot:
                         for item in result.content
                         if hasattr(item, "text")
                     )
-                print("RESULT TEXT SENT TO AI:")
-                print(repr(result_text))
+
+                # --- DEBUG LOGS (COMMENTED OUT) ---
+                # print("RESULT TEXT SENT TO AI:")
+                # print(repr(result_text))
 
                 # Send result back to the AI model
                 messages.append({
@@ -210,9 +211,10 @@ class MCP_ChatBot:
                     for tool in response.tools
                 ]
 
-                print("\nTools registered with Cloudflare AI:")
-                for tool in self.available_tools:
-                    print("-", tool["function"]["name"])
+                # --- DEBUG LOGS (COMMENTED OUT) ---
+                # print("\nTools registered with Cloudflare AI:")
+                # for tool in self.available_tools:
+                #     print("-", tool["function"]["name"])
 
                 # Start chatbot
                 await self.chat_loop()
