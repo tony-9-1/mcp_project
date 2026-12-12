@@ -1,4 +1,3 @@
-
 import os
 import json
 import asyncio
@@ -70,28 +69,23 @@ class MCP_ChatBot:
             )
 
             print("=========================================\n")
+
+            # Build Cloudflare-compatible assistant message (content must be a string, never None)
             assistant_msg = {
                 "role": "assistant",
-                "content": assistant_message.content,
-                "tool_calls": [
-                    tool_call.model_dump(exclude_none=True)
-                    for tool_call in assistant_message.tool_calls
-                ]
+                "content": assistant_message.content or ""
             }
-            messages.append(assistant_msg)
-            # Add Claude-equivalent assistant response to history
+
             if assistant_message.tool_calls:
                 assistant_msg["tool_calls"] = [
                     tool_call.model_dump(exclude_none=True)
                     for tool_call in assistant_message.tool_calls
                 ]
-            # messages.append(
-            #     assistant_message.model_dump(exclude_none=True)
-            # )
+
+            messages.append(assistant_msg)
 
             # If no tools are requested, print final answer
             if not assistant_message.tool_calls:
-
                 print(assistant_message.content)
                 return
 
