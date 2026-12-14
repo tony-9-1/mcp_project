@@ -4,10 +4,19 @@ import os
 from contextlib import AsyncExitStack
 from typing import Any, Dict, List, TypedDict
 
-from dotenv import load_dotenv
-from mcp import ClientSession, StdioServerParameters
-from mcp.client.stdio import stdio_client
-from openai import AsyncOpenAI
+from dotenv import load_dotenv  # pyright: ignore[reportMissingImports]
+from mcp import ClientSession, StdioServerParameters  # pyright: ignore[reportMissingImports]
+from mcp.client.stdio import stdio_client  # pyright: ignore[reportMissingImports]
+from openai import APIStatusError, AsyncOpenAI  # pyright: ignore[reportMissingImports]
+
+from utils import (
+    MAX_TOOL_ROUNDS,
+    SYSTEM_PROMPT,
+    _coerce_args,
+    _expand_artifacts,
+    _stash_if_large,
+    call_fetch_full,
+)
 
 load_dotenv()
 
@@ -41,6 +50,8 @@ class MCP_ChatBot:
 
         self.available_tools: List[ToolDefinition] = []
         self.tool_to_session: Dict[str, ClientSession] = {}
+        self.artifacts: Dict[str, str] = {}
+        self.tool_defaults: dict[str, dict] = {}
 
     async def connect_to_server(self, server_name: str, server_config: dict) -> None:
         """Connect to a single MCP server."""
@@ -60,11 +71,13 @@ class MCP_ChatBot:
             response = await session.list_tools()
             tools = response.tools
             print(f"\nConnected to {server_name} with tools:", [t.name for t in tools])
+            server_defaults = server_config.get("defaultArgs", {})
+            per_tool_defaults = server_config.get("toolDefaults", {})
 
             for tool in tools:
                 self.tool_to_session[tool.name] = session
                 schema = getattr(tool, "input_schema", None) or getattr(
-                    tool, "inputSchema", {}
+                    tool, "input_schema", {}
                 )
                 self.available_tools.append(
                     {
@@ -76,6 +89,11 @@ class MCP_ChatBot:
                         },
                     }
                 )
+                props = (tool.input_schema or {}).get("properties", {})
+                merged = {**server_defaults, **per_tool_defaults.get(tool.name, {})}
+                self.tool_defaults[tool.name] = {
+                    k: v for k, v in merged.items() if k in props
+                }
         except Exception as e:
             print(f"Failed to connect to {server_name}: {e}")
 
@@ -92,80 +110,114 @@ class MCP_ChatBot:
             print(f"Error loading server configuration: {e}")
             raise
 
-    async def process_query(self, query: str) -> None:
-        """Process a user query using Cloudflare Workers AI, matching the Anthropic control flow."""
-        messages: List[Dict[str, Any]] = [{"role": "user", "content": query}]
+    async def process_query(self, query: str, messages: List[Dict[str, Any]]) -> None:
+        """Process a user query with loop guards, schema coercion, and error visibility."""
+        messages.append({"role": "user", "content": query})
+        seen_calls = set()
 
-        process_query = True
-        while process_query:
+        for _ in range(MAX_TOOL_ROUNDS):
             try:
                 response = await self.openai.chat.completions.create(
                     model=self.model,
                     messages=messages,
                     tools=self.available_tools if self.available_tools else None,
                     tool_choice="auto" if self.available_tools else None,
-                    max_tokens=2024,
+                    parallel_tool_calls=False,
+                    max_tokens=4096,
                 )
+            except APIStatusError as e:
+                print(f"Exception type: {type(e).__name__}")
+                print(f"Status code: {e.status_code}")
+                print(f"Response body: {e.response.text}")
+                return
             except Exception as e:
                 print(f"Exception type: {type(e).__name__}")
-                print(f"Exception: {repr(e)}")
-                if hasattr(e, "response"):
-                    print(f"Response body: {e.response.text}")
+                print(f"Exception: {e!r}")
                 return
 
             assistant_message = response.choices[0].message
 
-            # 1. Print any text content immediately (matches Anthropic's `if content.type == 'text'`)
             if assistant_message.content:
                 print(f"\nAssistant: {assistant_message.content}")
 
-            # 2. Build Cloudflare-compatible assistant message (content must be a string, never None)
             assistant_msg: Dict[str, Any] = {
                 "role": "assistant",
                 "content": assistant_message.content or "",
             }
-
             if assistant_message.tool_calls:
                 assistant_msg["tool_calls"] = [
-                    tool_call.model_dump(exclude_none=True)
-                    for tool_call in assistant_message.tool_calls
+                    tc.model_dump(exclude_none=True)
+                    for tc in assistant_message.tool_calls
                 ]
-
             messages.append(assistant_msg)
 
-            # 3. Stop the loop if no tools were called (matches Anthropic's `len(response.content) == 1` text check)
             if not assistant_message.tool_calls:
-                process_query = False
-                continue
+                return
 
-            # 4. Execute requested tools and append results
             for tool_call in assistant_message.tool_calls:
                 tool_name = tool_call.function.name
-                tool_args = json.loads(tool_call.function.arguments)
-
-                print(f"Calling tool {tool_name} with args {tool_args}")
-
-                # Route tool call to the specific MCP session owning that tool
-                session = self.tool_to_session.get(tool_name)
-                if not session:
-                    result_text = f"Error: Tool '{tool_name}' not found."
+                try:
+                    raw_args = json.loads(tool_call.function.arguments or "{}")
+                except json.JSONDecodeError as e:
+                    raw_args = {}
+                    result_text = f"Error: invalid JSON arguments: {e}"
                 else:
-                    result = await session.call_tool(tool_name, arguments=tool_args)
+                    schema = next(
+                        (
+                            t["function"].get("parameters", {})
+                            for t in self.available_tools
+                            if t["function"]["name"] == tool_name
+                        ),
+                        {},
+                    )
+                    defaults = self.tool_defaults.get(tool_name, {})
+                    merged_args = {
+                        **defaults,
+                        **raw_args,
+                    }
+                    tool_args = _coerce_args(merged_args, schema)
+                    tool_args = _expand_artifacts(tool_args, self.artifacts)
+                    call_sig = (tool_name, json.dumps(tool_args, sort_keys=True))
 
-                    # Convert MCP result into a flat string for Cloudflare
-                    if getattr(result, "structured_content", None) is not None:
-                        result_text = json.dumps(
-                            result.structured_content,
-                            ensure_ascii=False,
+                    if call_sig in seen_calls:
+                        result_text = (
+                            "Error: identical tool call already executed in this turn. "
+                            "Use the previous result instead of retrying."
                         )
+                        print(f"Blocked duplicate call: {tool_name} {tool_args}")
                     else:
-                        result_text = "\n".join(
-                            item.text
-                            for item in result.content
-                            if hasattr(item, "text")
-                        )
+                        seen_calls.add(call_sig)
+                        print(f"Calling tool {tool_name} with args {tool_args}")
 
-                # Append tool result using OpenAI/Cloudflare's 'tool' role
+                        session = self.tool_to_session.get(tool_name)
+                        if not session:
+                            result_text = f"Error: Tool '{tool_name}' not found."
+                        else:
+                            result = await session.call_tool(
+                                tool_name, arguments=tool_args
+                            )
+                            if getattr(result, "structured_content", None) is not None:
+                                raw_result = json.dumps(
+                                    result.structured_content, ensure_ascii=False
+                                )
+                            else:
+                                raw_result = "\n".join(
+                                    item.text
+                                    for item in result.content
+                                    if hasattr(item, "text")
+                                )
+
+                            is_err = getattr(result, "isError", False)
+                            result_text = (
+                                raw_result
+                                if is_err
+                                else _stash_if_large(raw_result, self.artifacts)
+                            )
+                            print(
+                                f"  -> isError={is_err}, len={len(result_text)}, "
+                                f"preview={result_text[:160]!r}"
+                            )
+
                 messages.append(
                     {
                         "role": "tool",
@@ -174,11 +226,15 @@ class MCP_ChatBot:
                     }
                 )
 
+        print(f"\nStopped after {MAX_TOOL_ROUNDS} tool rounds.")
+
     async def chat_loop(self) -> None:
-        """Run an interactive chat loop."""
+        """Run an interactive chat loop preserving conversation history."""
         print("\nMCP Chatbot Started!")
         print("Using Cloudflare Workers AI")
         print("Type your queries or 'quit' to exit.")
+
+        messages: List[Dict[str, Any]] = [{"role": "system", "content": SYSTEM_PROMPT}]
 
         while True:
             try:
@@ -188,10 +244,10 @@ class MCP_ChatBot:
                 if not query:
                     continue
 
-                await self.process_query(query)
+                await self.process_query(query, messages)
                 print("\n")
             except Exception as e:
-                print(f"\nError: {str(e)}")
+                print(f"\nError: {e!r}")
 
     async def cleanup(self) -> None:
         """Cleanly close all MCP server connections."""

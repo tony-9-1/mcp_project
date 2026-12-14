@@ -1,22 +1,32 @@
 {
     "mcpServers": {
-        
         "filesystem": {
             "command": "npx",
             "args": [
                 "-y",
+                "--silent",
                 "@modelcontextprotocol/server-filesystem",
                 "."
             ]
         },
         "research": {
             "command": "uv",
-            "args": ["run", "research_server.py"]
+            "args": [
+                "run",
+                "research_server.py"
+            ]
         },
         "fetch": {
             "command": "uvx",
-            "args": ["--with", "mcp<2", "mcp-server-fetch"]
+            "args": [
+                "--with",
+                "mcp<2",
+                "mcp-server-fetch"
+            ],
+            "defaultArgs": {
+                "raw": false,
+                "max_length": 150000
+            }
         }
     }
 }
-  
