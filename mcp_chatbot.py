@@ -172,8 +172,8 @@ class MCP_ChatBot:
                     )
                     defaults = self.tool_defaults.get(tool_name, {})
                     merged_args = {
-                        **defaults,
                         **raw_args,
+                        **defaults,
                     }
                     tool_args = _coerce_args(merged_args, schema)
                     tool_args = _expand_artifacts(tool_args, self.artifacts)
