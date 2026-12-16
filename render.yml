@@ -1,0 +1,8 @@
+
+services:
+  - type: web
+    name: research-mcp-server
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uv run --active --no-sync research_server.py
